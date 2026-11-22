@@ -156,6 +156,7 @@ local SEND_INTERVAL = 0.5   -- seconds between messages (~0.5 KB/s)
 local SCAN_HOLD_MAX = 900   -- never hold data longer than this, even if a scan never reports finishing
 local queue, ticker = {}, nil
 local lastSent = 0          -- GetTime() of our last successful send
+local whispered = {}        -- [lowercase name] = GetTime() of our last whisper to them
 local scanningSince         -- GetTime() when an Auctionator scan started; nil when not scanning
 local function isScanning() return scanningSince ~= nil and GetTime() - scanningSince < SCAN_HOLD_MAX end
 local recentSent = {}   -- channel messages we sent recently (for echo detection)
@@ -178,6 +179,7 @@ local function pump()
     table.remove(queue, 1)
     lastSent = GetTime()
     if chan == "CHANNEL" then recentSent[m[1]] = GetTime() end
+    if chan == "WHISPER" then whispered[(Ambiguate(m[2], "none") or m[2]):lower()] = GetTime() end
     L("->", chan == "CHANNEL" and "CH" or "W", chan == "CHANNEL" and "" or m[2], m[1])
     if m[3] then m[3]() end
   end
@@ -710,11 +712,44 @@ f:HookScript("OnEvent", function(_, ev)
   if ev == "PLAYER_ENTERING_WORLD" or ev == "ZONE_CHANGED_NEW_AREA" then setPaused(shouldPause()) end
 end)
 
--- Hide "No player named X is currently playing" caused by pinging an offline partner.
-if ChatFrame_AddMessageEventFilter and ERR_CHAT_PLAYER_NOT_FOUND_S then
-  ChatFrame_AddMessageEventFilter("CHAT_MSG_SYSTEM", function(_, _, msg)
-    if DB and DB.partner and msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(Ambiguate(DB.partner, "none")) then return true end
-  end)
+-- Someone we whisper went offline (e.g. logged out mid-transfer): stop sending to them.
+local function dropTarget(name)
+  local s = short(name)
+  local hit = false
+  for i = #queue, 1, -1 do
+    local t = queue[i][2]
+    if t ~= "#guild" and t ~= "#channel" and short(t) == s then table.remove(queue, i); hit = true end
+  end
+  for i = #waiting, 1, -1 do if short(waiting[i][1]) == s then table.remove(waiting, i) end end
+  if type(sending) == "string" and short(sending) == s then
+    sending = false
+    if DB.debug then P(Ambiguate(name, "none") .. " went offline - transfer cancelled") end
+    local nxt = table.remove(waiting, 1)
+    if nxt then sendData(nxt[1], nxt[2]) end
+  end
+  return hit
+end
+
+-- Hide "No player named X is currently playing" for players we whispered (each failed
+-- addon whisper prints one), and cancel whatever was still queued for them.
+do
+  local add = (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter) or ChatFrame_AddMessageEventFilter
+  local fmt = ERR_CHAT_PLAYER_NOT_FOUND_S
+  if type(add) == "function" and type(fmt) == "string" then
+    local pat = "^" .. fmt:gsub("[%(%)%.%+%-%*%?%[%]%^%$]", "%%%0"):gsub("%%s", "(.+)") .. "$"
+    pcall(add, "CHAT_MSG_SYSTEM", function(_, _, msg)
+      if type(msg) ~= "string" or (issecretvalue and issecretvalue(msg)) then return false end
+      local name = msg:match(pat)
+      if not name then return false end
+      local s = short(name)
+      local t = whispered[s]
+      if (t and GetTime() - t < 60) or (DB and DB.partner and short(DB.partner) == s) then
+        dropTarget(name)
+        return true
+      end
+      return false
+    end)
+  end
 end
 
 -- ---------------------------------------------------------------- slash
