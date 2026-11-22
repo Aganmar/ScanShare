@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.4
+- Fixed "Ignored oversized transfer": a sync after a few days apart could exceed the 400-message limit and be rejected. Transfers now send the newest prices first and stop at 400 messages, so every version accepts them; the rest comes with the next scan. New versions also accept larger transfers.
+- Asks the game's compression to favour smaller output.
+
 ## 0.7.3
 - No more freeze when someone requests your prices: data is compressed with the game's built-in compression (near-instant) instead of in Lua, and the price list is built over several frames. Still compatible with earlier 0.7 versions.
 - Quieter chat: one line when a transfer starts and one when it finishes (progress lines only with debug on).

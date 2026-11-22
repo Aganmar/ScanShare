@@ -6,7 +6,8 @@ local ADDON, ns = ...
 local PREFIX = "ScanShr1"
 local CHANNEL = "ScanShare"
 local CHUNK = 230
-local MAX_CHUNKS = 400          -- reject transfers larger than this
+local MAX_CHUNKS = 1200         -- reject transfers larger than this
+local SEND_MAX = 400            -- never send more than this (older versions reject anything over 400)
 local OUTLIER = 10              -- x higher/lower than your own price = suspicious
 local CONFIRM_MATCH = 0.25      -- a second sender within 25% confirms a held price
 local POISON_SHARE = 0.20       -- >20% outliers from one sender = reject whole transfer
@@ -122,7 +123,8 @@ end
 local function pack(text)
   if LD then
     if nativeDeflate() then
-      local ok, raw = pcall(C_EncodingUtil.CompressString, text, Enum.CompressionMethod.Deflate)
+      local lvl = Enum.CompressionLevel and (Enum.CompressionLevel.OptimizeForSize or Enum.CompressionLevel.Default)
+      local ok, raw = pcall(C_EncodingUtil.CompressString, text, Enum.CompressionMethod.Deflate, lvl)
       if ok and type(raw) == "string" and #raw > 0 then return "L", LD:EncodeForWoWAddonChannel(raw) end
     end
     -- pure-Lua fallback: level 5 is ~10x faster than 9 for ~2% more data
@@ -331,7 +333,7 @@ local function sendData(target, since)
       if e and type(e.m) == "number" and e.m > 0 then
         local d = lastDay(e)
         if d and d >= since then
-          lines[#lines + 1] = key .. "\t" .. b36(e.m) .. "\t" .. b36(d); n = n + 1
+          lines[#lines + 1] = { key .. "\t" .. b36(e.m) .. "\t" .. b36(d), d }; n = n + 1
         end
       end
     end
@@ -351,8 +353,20 @@ finishData = function(target, lines, n)
   end
   local sentScan = scanTime()
   served[short(target)] = { at = GetTime(), scan = sentScan }
-  local kind, data = pack(table.concat(lines, "\n"))
+  -- newest prices first; if it's too big for one transfer, drop the oldest until it fits
+  table.sort(lines, function(a, b) return a[2] > b[2] end)
+  local strs = {}
+  for i = 1, n do strs[i] = lines[i][1] end
+  local kind, data = pack(table.concat(strs, "\n"))
   local total = math.ceil(#data / CHUNK)
+  local tries = 0
+  while total > SEND_MAX and tries < 4 do
+    n = math.max(1, math.floor(n * SEND_MAX / total * 0.95))
+    for i = #strs, n + 1, -1 do strs[i] = nil end
+    kind, data = pack(table.concat(strs, "\n"))
+    total = math.ceil(#data / CHUNK)
+    tries = tries + 1
+  end
   sending = target
   P(("Sending %d prices to %s (%d messages)"):format(n, Ambiguate(target, "none"), total))
   for i = 1, total do
