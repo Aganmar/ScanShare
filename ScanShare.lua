@@ -633,7 +633,27 @@ f:SetScript("OnEvent", function(_, ev, a1, a2, a3, a4)
         end
       end
       if #evs > 0 then
-        watched = pcall(bus.Register, bus, { ReceiveEvent = function(_, ev)
+        -- Auctionator reports "scan complete" even when a scan was cut short (e.g. you searched
+        -- for something mid-scan), with just that search's results. Only count a scan whose size
+        -- is in line with recent full scans of the same kind.
+        local SIZE_KEEP, SIZE_MIN_FIRST = 3 * 86400, 300
+        local function plausible(kind, count)
+          if type(count) ~= "number" then return true end
+          DB.scanSizes = DB.scanSizes or {}
+          local hist = DB.scanSizes[kind] or {}
+          local now, best, kept = time(), 0, {}
+          for _, h in ipairs(hist) do
+            if now - h[2] < SIZE_KEEP then kept[#kept + 1] = h; if h[1] > best then best = h[1] end end
+          end
+          local ok = (best > 0 and count >= best * 0.5) or (best == 0 and count >= SIZE_MIN_FIRST)
+          if ok then
+            kept[#kept + 1] = { count, now }
+            while #kept > 5 do table.remove(kept, 1) end
+          end
+          DB.scanSizes[kind] = kept
+          return ok, best
+        end
+        watched = pcall(bus.Register, bus, { ReceiveEvent = function(_, ev, results)
           if starts[ev] then
             scanningSince = GetTime()
             if DB.debug then P("Scan started - holding price data") end
@@ -643,7 +663,16 @@ f:SetScript("OnEvent", function(_, ev, a1, a2, a3, a4)
           end
           if ends[ev] then scanningSince = nil end
           local t = map[ev] and map[ev]()
-          if t and t > (DB.doneScan or 0) then DB.doneScan = t; if DB.debug then P("Scan finished") end end
+          if t and t > (DB.doneScan or 0) then
+            local count = type(results) == "table" and #results or nil
+            local ok, best = plausible(ev, count)
+            if ok then
+              DB.doneScan = t
+              if DB.debug then P(("Scan finished (%s results)"):format(count or "?")) end
+            else
+              P(("Scan was interrupted (%d results vs ~%d for a full scan) - not shared"):format(count, best))
+            end
+          end
         end }, evs) and next(map) ~= nil
       end
     end

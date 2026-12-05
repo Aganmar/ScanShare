@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.7.5
+- Fixed: a scan that was cut short (for example by searching mid-scan or leaving the AH) could be shared as a full scan. Auctionator reports these as complete, so ScanShare now checks the scan's size against your recent full scans and doesn't share ones that are far smaller.
+
 ## 0.7.4
 - Fixed "Ignored oversized transfer": a sync after a few days apart could exceed the 400-message limit and be rejected. Transfers now send the newest prices first and stop at 400 messages, so every version accepts them; the rest comes with the next scan. New versions also accept larger transfers.
 - Asks the game's compression to favour smaller output.
