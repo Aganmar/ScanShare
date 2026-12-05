@@ -62,6 +62,20 @@ local function resetAutoscan(scan)
   end
 end
 
+-- Auctionator calls its listeners one after another with no protection: an error in ours would
+-- stop the rest (its scan progress bar would sit at 99%). Never let one escape.
+local function guarded(fn)
+  return function(...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+      if ScanShareDB then ScanShareDB.lastError = tostring(err) end
+      if ScanShareDB and ScanShareDB.debug and DEFAULT_CHAT_FRAME then
+        DEFAULT_CHAT_FRAME:AddMessage("|cff33bbffScanShare|r internal error: " .. tostring(err))
+      end
+    end
+  end
+end
+
 local function scanTime()
   return (ScanShareDB and ScanShareDB.doneScan) or 0
 end
@@ -653,7 +667,7 @@ f:SetScript("OnEvent", function(_, ev, a1, a2, a3, a4)
           DB.scanSizes[kind] = kept
           return ok, best
         end
-        watched = pcall(bus.Register, bus, { ReceiveEvent = function(_, ev, results)
+        watched = pcall(bus.Register, bus, { ReceiveEvent = guarded(function(_, ev, results)
           if starts[ev] then
             scanningSince = GetTime()
             if DB.debug then P("Scan started - holding price data") end
@@ -673,13 +687,13 @@ f:SetScript("OnEvent", function(_, ev, a1, a2, a3, a4)
               P(("Scan was interrupted (%d results vs ~%d for a full scan) - not shared"):format(count, best))
             end
           end
-        end }, evs) and next(map) ~= nil
+        end) }, evs) and next(map) ~= nil
       end
     end
     local A = Auctionator and Auctionator.API and Auctionator.API.v1
     local lastPushed = scanTime()
     if A and A.RegisterForDBUpdate then
-      pcall(A.RegisterForDBUpdate, "ScanShare", function()
+      pcall(A.RegisterForDBUpdate, "ScanShare", guarded(function()
         if not watched then DB.doneScan = math.max(DB.doneScan or 0, startedScan()) end   -- fallback
         if incoming or paused then return end   -- our own writes don't trigger a push
         if currentAH then DB.scanAH = currentAH end
@@ -692,7 +706,7 @@ f:SetScript("OnEvent", function(_, ev, a1, a2, a3, a4)
           for _, d in pairs(DB.trusted or {}) do if type(d) == "string" then sent[short(d)] = true end end
           for s, full in pairs(peers) do if not sent[s] and allowed(full) then hello(full) end end
         end)
-      end)
+      end))
     end
   elseif ev == "AUCTION_HOUSE_SHOW" then
     local fac = UnitFactionGroup("npc")
