@@ -214,6 +214,10 @@ end
 -- ---------------------------------------------------------------- protocol
 -- H:<scan>:<newestDay>  hello        A:<scan>:<newestDay>  answer
 -- R:<sinceDay>          request      D<seq>/<total><kind><data>  chunk      E:<scan>:<count>  end
+-- T:<id>:<total>        transfer id, sent before its chunks
+-- R:<sinceDay>:<id>:<ranges>         resume: only the chunks we're missing
+-- X                     "I'm entering an instance": stop / hold the transfer between us
+-- (versions before 0.7.5 ignore T, X and the extra R fields)
 local peers, incoming, sending = {}, nil, false
 
 local function short(n) return (Ambiguate(n, "none") or n):lower() end
@@ -323,15 +327,46 @@ local waiting = {}   -- requests queued while a transfer is running
 local served = {}    -- short name -> last time we served them
 local BUILD_SLICE = 2000   -- database entries scanned per frame when building a transfer
 local finishData
-local function sendData(target, since)
+local lastOut              -- the last packed transfer, kept so an interrupted one can be resumed
+local dropTarget, nextWaiting
+
+-- Resend only the missing chunks of the last transfer. ranges: "12-80,95-251"
+local function resumeData(target, ranges)
+  local out = lastOut
+  sending = target
+  served[short(target)] = { at = GetTime(), scan = out.scan }
+  local list = {}
+  for a, b in ranges:gmatch("(%d+)%-(%d+)") do
+    for i = math.max(1, tonumber(a)), math.min(out.total, tonumber(b)) do
+      if #list < out.total then list[#list + 1] = i end
+    end
+  end
+  P(("Resuming transfer to %s (%d of %d messages left)"):format(Ambiguate(target, "none"), #list, out.total))
+  send(("T:%s:%d"):format(out.id, out.total), target)
+  for _, i in ipairs(list) do
+    send(("D%d/%d%s%s"):format(i, out.total, out.kind, out.data:sub((i - 1) * CHUNK + 1, i * CHUNK)), target)
+  end
+  send(("E:%d:%d"):format(out.scan, out.n), target, function()
+    sending = false
+    if scanTime() > out.scan then C_Timer.After(5, function() hello(target) end) end
+    nextWaiting()
+  end)
+end
+
+local function sendData(target, since, id, ranges)
   local db = priceDB()
   if not db then return end
+  local resume = id and lastOut and lastOut.id == id and lastOut.scan == scanTime()
+  -- they restarted while we were still sending to them: drop the rest of the old run
+  if id and type(sending) == "string" and short(sending) == short(target) then dropTarget(target) end
+  if resume and not sending then return resumeData(target, ranges) end
+  if id then served[short(target)] = nil end
   local sv = served[short(target)]
   if sv and GetTime() - sv.at < 120 and sv.scan == scanTime() then return end   -- same data sent recently
   if sending then
     for _, w in ipairs(waiting) do if short(w[1]) == short(target) then return end end
     if #waiting >= 5 then return end
-    waiting[#waiting + 1] = { target, since }
+    waiting[#waiting + 1] = { target, since, id, ranges }
     send("W:" .. #waiting, target)
     return
   end
@@ -342,6 +377,7 @@ local function sendData(target, since)
   local lines, n, i = {}, 0, 1
   local function step()
     if paused then sending = false; return end
+    if sending ~= target then return end   -- cancelled
     local stop = math.min(i + BUILD_SLICE - 1, #keys)
     for j = i, stop do
       local key = keys[j]
@@ -359,12 +395,17 @@ local function sendData(target, since)
   step()
 end
 
+nextWaiting = function()
+  local nxt = table.remove(waiting, 1)
+  if nxt then sendData(nxt[1], nxt[2], nxt[3], nxt[4]) end
+end
+
 finishData = function(target, lines, n)
+  if sending ~= target then return end   -- cancelled while the list was being built
   if n == 0 then
     sending = false
     send(("E:%d:0"):format(scanTime()), target)
-    local nxt = table.remove(waiting, 1)
-    if nxt then sendData(nxt[1], nxt[2]) end
+    nextWaiting()
     return
   end
   local sentScan = scanTime()
@@ -384,7 +425,9 @@ finishData = function(target, lines, n)
     tries = tries + 1
   end
   sending = target
+  lastOut = { id = b36(time()) .. b36(math.random(1, 1000000)), scan = sentScan, data = data, kind = kind, total = total, n = n }
   P(("Sending %d prices to %s (%d messages)"):format(n, Ambiguate(target, "none"), total))
+  send(("T:%s:%d"):format(lastOut.id, total), target)
   for i = 1, total do
     send(("D%d/%d%s%s"):format(i, total, kind, data:sub((i - 1) * CHUNK + 1, i * CHUNK)), target)
   end
@@ -392,8 +435,7 @@ finishData = function(target, lines, n)
     sending = false
     -- a scan finished while this was going out: offer the newer data
     if scanTime() > sentScan then C_Timer.After(5, function() hello(target) end) end
-    local nxt = table.remove(waiting, 1)
-    if nxt then sendData(nxt[1], nxt[2]) end
+    nextWaiting()
   end)
 end
 
@@ -478,16 +520,47 @@ local function apply(text, scan, sender, ah)
   return written, skipped, held
 end
 
+local partial   -- an interrupted transfer we can resume: { from, id, total, kind, chunks, got, since }
+
+-- Stop receiving, but keep what we have.
+local function stash()
+  local inc = incoming
+  incoming = nil
+  if inc and inc.id and inc.total and inc.got > 0 then
+    partial = { from = short(inc.from), id = inc.id, total = inc.total, kind = inc.kind, chunks = inc.chunks, got = inc.got, since = inc.since }
+  end
+  return inc
+end
+
+local function missingRanges(p)
+  local out, i = {}, 1
+  while i <= p.total do
+    if p.chunks[i] then i = i + 1
+    else
+      local a = i
+      while i <= p.total and not p.chunks[i] do i = i + 1 end
+      if #out == 19 then out[#out + 1] = a .. "-" .. p.total; break end   -- keep it inside one message
+      out[#out + 1] = a .. "-" .. (i - 1)
+    end
+  end
+  return table.concat(out, ",")
+end
+
 local function requestFrom(sender, ah)
   if incoming or isScanning() then return end
   local db = priceDB()
-  incoming = { from = sender, ah = (ah == "N") and "N" or "F", chunks = {}, got = 0, total = nil, started = GetTime(), active = GetTime(), patience = 45 }
+  local since = db and newestDay(db) or 0
+  local p = partial
+  partial = nil
+  if p and p.from ~= short(sender) then p = nil end
+  if p then since = p.since end
+  incoming = { from = sender, ah = (ah == "N") and "N" or "F", chunks = {}, got = 0, total = nil, started = GetTime(), active = GetTime(), patience = 45, since = since, resume = p }
   local mine = incoming
-  send("R:" .. (db and newestDay(db) or 0), sender)
+  send(p and ("R:%d:%s:%s"):format(since, p.id, missingRanges(p)) or ("R:" .. since), sender)
   local function check()
     if incoming ~= mine then return end
     if GetTime() - mine.active > mine.patience then
-      incoming = nil
+      if mine.resume and not mine.id then partial = mine.resume; incoming = nil else stash() end
       P("Transfer from " .. Ambiguate(sender, "none") .. " stalled - /scanshare sync to retry")
     else
       C_Timer.After(10, check)
@@ -554,7 +627,25 @@ local function onMessage(msg, sender)
       if DB.debug then P("Queued at " .. Ambiguate(sender, "none") .. " (#" .. (msg:match("W:(%d+)") or "?") .. ")") end
     end
   elseif kind == "R" then
-    sendData(sender, tonumber(msg:match("^R:(%d+)")) or 0)
+    local since, id, ranges = msg:match("^R:(%d+):(%w+):([%d%-,]*)")
+    sendData(sender, tonumber(since or msg:match("^R:(%d+)")) or 0, id, ranges)
+  elseif kind == "T" then
+    if not (incoming and short(incoming.from) == short(sender)) then return end
+    local id, total = msg:match("^T:(%w+):(%d+)")
+    if not id then return end
+    local p = incoming.resume
+    incoming.id, incoming.resume = id, nil
+    incoming.active, incoming.patience = GetTime(), 45
+    if p and p.id == id and p.total == tonumber(total) then
+      incoming.chunks, incoming.got, incoming.total, incoming.kind = p.chunks, p.got, p.total, p.kind
+      P(("Resuming prices from %s (%d/%d)..."):format(Ambiguate(sender, "none"), p.got, p.total))
+    else
+      incoming.chunks, incoming.got, incoming.total = {}, 0, nil
+    end
+  elseif kind == "X" then
+    if incoming and short(incoming.from) == short(sender) then stash() end
+    dropTarget(sender)
+    served[short(sender)] = nil
   elseif kind == "D" then
     if not (incoming and short(incoming.from) == short(sender)) then return end
     local i, total, enc, data = msg:match("^D(%d+)/(%d+)(%a)(.*)$")
@@ -573,7 +664,8 @@ local function onMessage(msg, sender)
     local scan, count = msg:match("^E:(%d+):(%d+)")
     scan, count = tonumber(scan), tonumber(count)
     if scan and scan > time() + 3600 then incoming = nil; return end
-    local inc = incoming; incoming = nil
+    local inc = incoming
+    if inc.total and inc.got < inc.total then stash() else incoming = nil end
     if count == 0 then P("Already up to date"); return end
     if not inc.total or inc.got < inc.total then P(("Sync incomplete (%d/%d) - try /scanshare sync"):format(inc.got, inc.total or 0)); return end
     local ok, text = pcall(unpack, inc.kind, table.concat(inc.chunks))
@@ -728,9 +820,16 @@ local function shouldPause()
   local inInstance, kind = IsInInstance()
   return inInstance and INSTANCE_TYPES[kind] or false
 end
+local resumeTo   -- who we were sending to when we entered an instance
 local function setPaused(p)
   p = p and true or false
   if p == paused then return end
+  if p then
+    -- tell whoever we're mid-transfer with, so they stop sending (or waiting) until we're back
+    local function bye(name) pcall(C_ChatInfo.SendAddonMessage, PREFIX, "X", "WHISPER", name); whispered[short(name)] = GetTime() end
+    if incoming then bye(incoming.from); stash() end
+    if type(sending) == "string" then bye(sending); resumeTo = sending end
+  end
   paused = p
   if p then
     f:UnregisterEvent("CHAT_MSG_ADDON")
@@ -742,7 +841,11 @@ local function setPaused(p)
   else
     f:RegisterEvent("CHAT_MSG_ADDON")
     if DB.debug then P("Resumed") end
-    C_Timer.After(5, function() if not paused then broadcast("Q:" .. haveTime()) end end)
+    C_Timer.After(5, function()
+      if paused then return end
+      broadcast("Q:" .. haveTime())
+      if resumeTo then hello(resumeTo); resumeTo = nil end
+    end)
   end
 end
 ns.IsPaused = function() return paused end
@@ -756,7 +859,7 @@ f:HookScript("OnEvent", function(_, ev)
 end)
 
 -- Someone we whisper went offline (e.g. logged out mid-transfer): stop sending to them.
-local function dropTarget(name)
+dropTarget = function(name)
   local s = short(name)
   local hit = false
   for i = #queue, 1, -1 do
@@ -766,9 +869,8 @@ local function dropTarget(name)
   for i = #waiting, 1, -1 do if short(waiting[i][1]) == s then table.remove(waiting, i) end end
   if type(sending) == "string" and short(sending) == s then
     sending = false
-    if DB.debug then P(Ambiguate(name, "none") .. " went offline - transfer cancelled") end
-    local nxt = table.remove(waiting, 1)
-    if nxt then sendData(nxt[1], nxt[2]) end
+    if DB.debug then P(Ambiguate(name, "none") .. " left or restarted - transfer stopped") end
+    nextWaiting()
   end
   return hit
 end
